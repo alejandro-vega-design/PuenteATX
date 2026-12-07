@@ -6,6 +6,10 @@
 -- - Incluye cruces entre condados para el panel "Uso entre condados" (requiere la migración 020).
 -- - No contiene información personal.
 -- - Puede ejecutarse nuevamente: primero elimina únicamente este mismo seed.
+-- - Cubre hasta 180 días hacia atrás desde el momento en que se ejecuta: el periodo
+--   "Últimos 90 días" tiene datos propios y también un periodo anterior de 90 días
+--   con el que comparar. Las fechas se calculan con now(), así que vuelve a
+--   ejecutarlo cuando quieras que los datos de demostración lleguen hasta hoy.
 -- - Para retirarlo, ejecuta supabase/demo/clear_insights_preview.sql.
 
 begin;
@@ -238,7 +242,9 @@ select
   event_name,
   now() - ((31 + (sequence_number % 27))::text || ' days')::interval,
   session.session_id,
-  'apoyo no encontrado',
+  (array['ayuda para reparar techo', 'guardería nocturna', 'dentista gratis fin de semana', 'clases de computación', 'comida para mascotas'])[
+    1 + (sequence_number % 5)
+  ],
   0,
   session.language,
   session.device_type,
@@ -882,6 +888,178 @@ cross join lateral generate_series(1, pair.sessions) as session(n)
 join demo_cross_resources resource
   on resource.county_key = lower(pair.resource_county)
  and resource.pool_number = 1 + (session.n % resource.pool_size);
+
+-- ---------------------------------------------------------------------------
+-- Historial extendido: días 58 a 179 hacia atrás.
+-- Hace que "Últimos 90 días" tenga datos de punta a punta y que su periodo
+-- anterior (días 90 a 179) exista para calcular las tendencias.
+--   - Periodo actual (días 58 a 89): volumen algo menor que el de los últimos
+--     30 días, así que sesiones, búsquedas y guardados suben.
+--   - Acciones de contacto: el periodo anterior es algo mayor, así que el KPI
+--     de 90 días baja (un ejemplo de tendencia negativa).
+--   - Búsquedas sin resultados: más al inicio y menos hoy (gráfica roja, KPI
+--     de tasa a la baja).
+-- No toca los últimos 30 días.
+-- ---------------------------------------------------------------------------
+create temporary table demo_category_index on commit drop as
+select
+  (row_number() over (order by slug) - 1)::integer as idx,
+  slug,
+  search_term
+from demo_categories;
+
+create temporary table demo_no_result_terms (idx integer primary key, term text not null) on commit drop;
+insert into demo_no_result_terms values
+  (0, 'ayuda para reparar techo'),
+  (1, 'guardería nocturna'),
+  (2, 'dentista gratis fin de semana'),
+  (3, 'clases de computación'),
+  (4, 'comida para mascotas');
+
+-- Búsquedas del periodo actual (días 58 a 89): una sesión distinta por búsqueda.
+insert into public.analytics_events (
+  event_name,
+  occurred_at,
+  anonymous_session_id,
+  category_slug,
+  area_code,
+  search_term_normalized,
+  search_result_count,
+  language,
+  device_type,
+  page_path,
+  environment,
+  schema_version,
+  metadata
+)
+select
+  'search_submitted',
+  date_trunc('day', now()) - (day_ago::text || ' days')::interval
+    + (((sequence_number * 37 + day_ago * 11) % 1440)::text || ' minutes')::interval,
+  md5('preview-extended-current-' || day_ago || '-' || sequence_number)::uuid,
+  category.slug,
+  (array['78617', '78653', '78660', '78701', '78702', '78703', '78704', '78721', '78723', '78724', '78727', '78729', '78741', '78744', '78745', '78747', '78748', '78749', '78750', '78751', '78752', '78753', '78754', '78757', '78758'])[
+    1 + ((sequence_number * 3 + day_ago) % 25)
+  ],
+  category.search_term,
+  3 + ((sequence_number + day_ago) % 18),
+  case when sequence_number % 4 = 0 then 'en' else 'es' end,
+  case
+    when sequence_number % 10 < 6 then 'mobile'
+    when sequence_number % 10 < 8 then 'desktop'
+    else 'tablet'
+  end,
+  '/recursos',
+  'preview',
+  1,
+  jsonb_build_object('demo_seed', 'puente-atx-insights-v1', 'demo_series', 'extended-current-searches')
+from generate_series(58, 89) as day_ago
+cross join lateral generate_series(1, round(20 + (89 - day_ago) * 0.45)::integer) as sequence_number
+join demo_category_index category
+  on category.idx = (sequence_number + day_ago) % 8;
+
+-- Búsquedas del periodo anterior (días 90 a 179): menos sesiones, pero con dos o
+-- tres búsquedas cada una. La primera lleva categoría, con una mezcla distinta a
+-- la actual para que haya categorías que suben y otras que bajan; las demás no.
+insert into public.analytics_events (
+  event_name,
+  occurred_at,
+  anonymous_session_id,
+  category_slug,
+  area_code,
+  search_term_normalized,
+  search_result_count,
+  language,
+  device_type,
+  page_path,
+  environment,
+  schema_version,
+  metadata
+)
+select
+  'search_submitted',
+  date_trunc('day', now()) - (day_ago::text || ' days')::interval
+    + (((sequence_number * 41 + day_ago * 7 + search_order * 301) % 1440)::text || ' minutes')::interval,
+  md5('preview-extended-previous-' || day_ago || '-' || sequence_number)::uuid,
+  case when search_order = 1 and sequence_number % 8 <> 0 then category.slug end,
+  (array['78617', '78653', '78660', '78701', '78702', '78703', '78704', '78721', '78723', '78724', '78727', '78729', '78741', '78744', '78745', '78747', '78748', '78749', '78750', '78751', '78752', '78753', '78754', '78757', '78758'])[
+    1 + ((sequence_number * 5 + day_ago + search_order) % 25)
+  ],
+  case when search_order = 1 and sequence_number % 8 <> 0 then category.search_term end,
+  2 + ((sequence_number + day_ago) % 15),
+  case when sequence_number % 4 = 0 then 'en' else 'es' end,
+  case
+    when sequence_number % 10 < 6 then 'mobile'
+    when sequence_number % 10 < 8 then 'desktop'
+    else 'tablet'
+  end,
+  '/recursos',
+  'preview',
+  1,
+  jsonb_build_object('demo_seed', 'puente-atx-insights-v1', 'demo_series', 'extended-previous-searches')
+from generate_series(90, 179) as day_ago
+cross join lateral generate_series(1, 20 + (day_ago % 7)) as sequence_number
+cross join (values (1), (2), (3)) as orders(search_order)
+join demo_category_index category
+  on category.idx = (array[1,1,1,1,1,0,0,0,0,7,7,7,7,5,5,5,4,4,4,2,2,2,6,6,6,3,3,3])[
+    1 + ((sequence_number + day_ago * 3) % 28)
+  ]
+where search_order < 3 or sequence_number % 2 = 0;
+
+-- Guardados, contactos y búsquedas sin resultados (días 61 a 179), por idioma y
+-- dispositivo. Reutilizan una sesión técnica por combinación para no inflar las
+-- sesiones activas.
+insert into public.analytics_events (
+  event_name,
+  occurred_at,
+  anonymous_session_id,
+  search_term_normalized,
+  search_result_count,
+  language,
+  device_type,
+  page_path,
+  environment,
+  schema_version,
+  metadata
+)
+select
+  plan.event_name,
+  date_trunc('day', now()) - (day_ago::text || ' days')::interval
+    + interval '1 minute'
+    + (sequence_number::text || ' seconds')::interval,
+  md5('preview-extended-' || plan.series_name || '-' || variant.language || '-' || variant.device_type)::uuid,
+  case when plan.event_name = 'search_no_results' then term.term end,
+  case when plan.event_name = 'search_no_results' then 0 end,
+  variant.language,
+  variant.device_type,
+  '/recursos',
+  'preview',
+  1,
+  jsonb_build_object(
+    'demo_seed', 'puente-atx-insights-v1',
+    'demo_series', 'extended-' || plan.series_name
+  )
+from (values
+  ('es', 'mobile'),
+  ('es', 'tablet'),
+  ('es', 'desktop'),
+  ('en', 'mobile'),
+  ('en', 'tablet'),
+  ('en', 'desktop')
+) as variant(language, device_type)
+cross join generate_series(61, 179) as day_ago
+cross join lateral (values
+  ('saves', 'resource_saved',
+    case when day_ago <= 89 then 3 + floor((89 - day_ago) / 10.0)::integer else 5 end),
+  ('contact-call', 'call_clicked', case when day_ago <= 89 then 3 else 4 end),
+  ('contact-whatsapp', 'whatsapp_clicked', case when day_ago <= 89 then 2 else 3 end),
+  ('contact-website', 'website_clicked', case when day_ago <= 89 then 4 else 5 end),
+  ('contact-directions', 'directions_clicked', 1),
+  ('no-results', 'search_no_results', case when day_ago <= 89 then 8 else 7 end)
+) as plan(series_name, event_name, event_count)
+cross join lateral generate_series(1, plan.event_count) as sequence_number
+join demo_no_result_terms term
+  on term.idx = (sequence_number + day_ago) % 5;
 
 commit;
 
